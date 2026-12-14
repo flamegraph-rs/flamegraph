@@ -23,7 +23,7 @@ anyhow = "1.0.43"
 cargo_metadata = "0.23"
 clap = { version = "4.0.11", features = ["derive"] }
 clap_complete = "4.0.2"
-indicatif = "0.18.0"
+
 inferno = { version = "0.12.2", default-features = false, features = ["multithreaded", "nameattr"] }
 opener = "0.9"
 shlex = "2.0.1"
@@ -37,6 +37,9 @@ blondie = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 quick-xml = { version = "0.42", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+indicatif = "0.18"
 
 [profile.release.build-override]
 opt-level = 0
