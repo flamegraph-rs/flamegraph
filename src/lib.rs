@@ -358,13 +358,19 @@ mod arch {
                         .stdout(Stdio::null())
                         .status()
                         .is_ok();
-                    if !dtrace_found {
+                    // dtrace on Windows splits the command at whitespace, and has no way to escape it.
+                    let has_whitespace = c.iter().any(|arg| arg.contains(char::is_whitespace));
+                    if dtrace_found && has_whitespace {
+                        eprintln!("dtrace on Windows does not support whitespace in the command, using blondie instead");
+                    }
+
+                    if !dtrace_found || has_whitespace {
                         let mut command_builder = Command::new(&c[0]);
                         command_builder.args(&c[1..]);
                         print_command(&command_builder, verbose);
 
                         let trace = blondie::trace_command(command_builder, false)
-                            .map_err(|err| anyhow!("could not find dtrace and could not profile using blondie: {err:?}"))?;
+                            .map_err(|err| anyhow!("could not use dtrace and could not profile using blondie: {err:?}"))?;
 
                         let f = std::fs::File::create("./cargo-flamegraph.stacks")
                             .context("unable to create temporary file 'cargo-flamegraph.stacks'")?;
