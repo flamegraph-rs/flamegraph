@@ -36,7 +36,7 @@ signal-hook = "0.4.1"
 blondie = "0.7"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-quick-xml = { version = "0.42", default-features = false }
+quick-xml = { version = "0.43", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 indicatif = "0.18"
