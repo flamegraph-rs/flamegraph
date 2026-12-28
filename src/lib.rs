@@ -321,7 +321,7 @@ mod arch {
     ) -> anyhow::Result<Option<PathBuf>> {
         let mut command = base_dtrace_command(sudo);
 
-        let dtrace_script = custom_cmd.unwrap_or(format!(
+        let dtrace_script = custom_cmd.clone().unwrap_or(format!(
             "profile-{freq} /pid == $target/ \
              {{ @[ustack(100)] = count(); }}",
         ));
@@ -365,6 +365,13 @@ mod arch {
                     }
 
                     if !dtrace_found || has_whitespace {
+                        if freq != 997 {
+                            bail!("blondie doesn't support custom frequency");
+                        }
+                        if custom_cmd.is_some() {
+                            bail!("blondie doesn't support custom command");
+                        }
+
                         let mut command_builder = Command::new(&c[0]);
                         command_builder.args(&c[1..]);
                         print_command(&command_builder, verbose);
