@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{anyhow, Context};
 use cargo_metadata::{Artifact, ArtifactDebuginfo, Message, MetadataCommand, Package, TargetKind};
@@ -96,13 +97,12 @@ enum Cli {
     Flamegraph(Opt),
 }
 
-fn build(opt: &Opt, kind: Vec<TargetKind>) -> anyhow::Result<Vec<Artifact>> {
-    use std::process::{Command, Output, Stdio};
+// Choose the profile for the debuginfo hint alongside the Cargo arguments.
+// The target kind alone doesn't identify the profile (e.g. build --test --release).
+fn build_command(opt: &Opt, kind: Vec<TargetKind>) -> (Command, Option<&str>) {
     let mut cmd = Command::new("cargo");
-
-    // This will build benchmarks with the `bench` profile. This is needed
-    // because the `--profile` argument for `cargo build` is unstable.
-    if !opt.dev && (opt.bench.is_some() || opt.unit_bench.is_some()) {
+    let benchmark = !opt.dev && (opt.bench.is_some() || opt.unit_bench.is_some());
+    if benchmark {
         cmd.args(["bench", "--no-run"]);
     } else if opt.unit_test.is_some() {
         cmd.args(["test", "--no-run"]);
@@ -110,12 +110,17 @@ fn build(opt: &Opt, kind: Vec<TargetKind>) -> anyhow::Result<Vec<Artifact>> {
         cmd.arg("build");
     }
 
-    if let Some(profile) = &opt.profile {
+    let profile = if let Some(profile) = opt.profile.as_deref() {
         cmd.arg("--profile").arg(profile);
-    } else if !opt.dev && opt.bench.is_none() && opt.unit_bench.is_none() {
-        // do not use `--release` when we are building for `bench`
+        (!opt.dev).then_some(profile)
+    } else if opt.dev {
+        None
+    } else if benchmark {
+        Some("bench")
+    } else {
         cmd.arg("--release");
-    }
+        Some("release")
+    };
 
     if let Some(ref package) = opt.package {
         cmd.arg("--package");
@@ -187,6 +192,10 @@ fn build(opt: &Opt, kind: Vec<TargetKind>) -> anyhow::Result<Vec<Artifact>> {
         println!("build command: {:?}", cmd);
     }
 
+    (cmd, profile)
+}
+
+fn build(mut cmd: Command) -> anyhow::Result<Vec<Artifact>> {
     let Output { status, stdout, .. } = cmd
         .stderr(Stdio::inherit())
         .output()
@@ -205,7 +214,16 @@ fn build(opt: &Opt, kind: Vec<TargetKind>) -> anyhow::Result<Vec<Artifact>> {
         .collect()
 }
 
-fn workload(opt: &Opt, artifacts: &[Artifact]) -> anyhow::Result<Vec<String>> {
+fn debug_env_var(profile: &str) -> String {
+    let key = profile.to_ascii_uppercase().replace('-', "_");
+    format!("CARGO_PROFILE_{key}_DEBUG")
+}
+
+fn workload(
+    opt: &Opt,
+    artifacts: &[Artifact],
+    profile: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     let mut trailing_arguments = opt.trailing_arguments.clone();
 
     if artifacts.iter().all(|a| a.executable.is_none()) {
@@ -258,24 +276,12 @@ fn workload(opt: &Opt, artifacts: &[Artifact]) -> anyhow::Result<Vec<String>> {
             )
         })?;
 
-    if !opt.dev && debug_level == &ArtifactDebuginfo::None {
-        let profile = match opt
-            .example
-            .as_ref()
-            .or(opt.bin.as_ref())
-            .or_else(|| opt.unit_test.as_ref().unwrap_or(&None).as_ref())
-        {
-            // binaries, examples and unit tests use release profile
-            Some(_) => "release",
-            // tests use the bench profile in release mode.
-            _ => "bench",
-        };
-
+    if let (Some(profile), ArtifactDebuginfo::None) = (profile, debug_level) {
         eprintln!("\nWARNING: profiling without debuginfo. Enable symbol information by adding the following lines to Cargo.toml:\n");
         eprintln!("[profile.{}]", profile);
         eprintln!("debug = true\n");
         eprintln!("Or set this environment variable:\n");
-        eprintln!("CARGO_PROFILE_{}_DEBUG=true\n", profile.to_uppercase());
+        eprintln!("{}=true\n", debug_env_var(profile));
     }
 
     let mut command = Vec::with_capacity(1 + trailing_arguments.len());
@@ -488,7 +494,74 @@ fn main() -> anyhow::Result<()> {
         Vec::new()
     };
 
-    let artifacts = build(&opt, kind)?;
-    let workload = workload(&opt, &artifacts)?;
+    let (cmd, profile) = build_command(&opt, kind);
+    let artifacts = build(cmd)?;
+    let workload = workload(&opt, &artifacts, profile)?;
     flamegraph::generate_flamegraph_for_workload(Workload::Command(workload), opt.graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debuginfo_hint_matches_the_cargo_invocation() {
+        let cases = [
+            ("--bin app", "build --release", Some("release")),
+            ("--example hello", "build --release", Some("release")),
+            ("--test integration", "build --release", Some("release")),
+            (
+                "--unit-test -- example_test",
+                "test --no-run --release",
+                Some("release"),
+            ),
+            (
+                "--unit-test app",
+                "test --no-run --release",
+                Some("release"),
+            ),
+            ("--bench speed", "bench --no-run", Some("bench")),
+            ("--unit-bench", "bench --no-run", Some("bench")),
+            ("--test integration --dev", "build", None),
+            ("--unit-test --dev", "test --no-run", None),
+            (
+                "--test integration --profile fast-run --dev",
+                "build --profile fast-run",
+                None,
+            ),
+            (
+                "--test integration --profile fast-run",
+                "build --profile fast-run",
+                Some("fast-run"),
+            ),
+            (
+                "--bench speed --profile fast-run",
+                "bench --no-run --profile fast-run",
+                Some("fast-run"),
+            ),
+        ];
+        for (flags, args, expected) in cases {
+            let Cli::Flamegraph(opt) = Cli::parse_from(
+                ["cargo", "flamegraph"]
+                    .into_iter()
+                    .chain(flags.split_whitespace()),
+            );
+            let (cmd, profile) = build_command(&opt, Vec::new());
+            let actual: Vec<_> = cmd.get_args().collect();
+            let prefix: Vec<_> = args.split_whitespace().map(std::ffi::OsStr::new).collect();
+            assert!(actual.starts_with(&prefix), "{flags}: {cmd:?}");
+            assert_eq!(
+                actual.contains(&std::ffi::OsStr::new("--release")),
+                args.contains("--release"),
+                "{flags}"
+            );
+            assert_eq!(profile, expected, "{flags}");
+        }
+    }
+
+    #[test]
+    fn cargo_profile_environment_key() {
+        assert_eq!(debug_env_var("release"), "CARGO_PROFILE_RELEASE_DEBUG");
+        assert_eq!(debug_env_var("fast-run"), "CARGO_PROFILE_FAST_RUN_DEBUG");
+    }
 }
