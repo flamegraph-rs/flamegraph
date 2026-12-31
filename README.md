@@ -263,7 +263,11 @@ debug = true
 
 Or set the environment variable [CARGO_PROFILE_RELEASE_DEBUG=true](https://doc.rust-lang.org/cargo/reference/config.html#profilenamedebug).
 
-Please note that tests, unit tests and benchmarks use the `bench` profile in release mode (see [here](https://doc.rust-lang.org/cargo/reference/profiles.html#profile-selection)).
+Integration tests (`--test`) and unit tests (`--unit-test`) also use `release` by default.
+Benchmarks (`--bench` and `--unit-bench`) use `bench` instead.
+If you pass `--profile <name>`, enable debug information in the
+[selected profile](https://doc.rust-lang.org/cargo/reference/profiles.html#profile-selection).
+For example, `--profile fast-run` uses `[profile.fast-run]` or `CARGO_PROFILE_FAST_RUN_DEBUG=true`.
 
 ## Usage with benchmarks
 
