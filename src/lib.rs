@@ -243,6 +243,7 @@ mod arch {
 
     pub fn output(
         trace_file: Option<PathBuf>,
+        recorded: bool,
         script_no_inline: bool,
         _sudo: Option<Option<&str>>,
     ) -> anyhow::Result<Vec<u8>> {
@@ -260,8 +261,11 @@ mod arch {
             .arg(r#"/trace-toc/*/data/table[@schema="time-profile"]"#)
             .output()
             .context("run xctrace export failed.")?;
-        std::fs::remove_dir_all(&trace_file)
-            .with_context(|| anyhow!("remove trace({}) failed.", trace_file.to_string_lossy()))?;
+        if recorded {
+            std::fs::remove_dir_all(&trace_file).with_context(|| {
+                anyhow!("remove trace({}) failed.", trace_file.to_string_lossy())
+            })?;
+        }
         if !output.status.success() {
             bail!(
                 "unable to run 'xctrace export': ({}) {}",
@@ -397,7 +401,7 @@ mod arch {
     }
 
     pub fn output(
-        _: Option<PathBuf>,
+        input: Option<PathBuf>,
         script_no_inline: bool,
         sudo: Option<Option<&str>>,
     ) -> anyhow::Result<Vec<u8>> {
@@ -407,7 +411,7 @@ mod arch {
 
         // Ensure the file is readable by the current user if dtrace was run
         // with sudo.
-        if sudo.is_some() {
+        if input.is_none() && sudo.is_some() {
             #[cfg(unix)]
             if let Ok(user) = env::var("USER") {
                 Command::new("sudo")
@@ -419,15 +423,15 @@ mod arch {
             }
         }
 
-        let mut buf = vec![];
-        let mut f = File::open("cargo-flamegraph.stacks")
-            .context("failed to open dtrace output file 'cargo-flamegraph.stacks'")?;
-
-        f.read_to_end(&mut buf)
-            .context("failed to read dtrace expected output file 'cargo-flamegraph.stacks'")?;
-
-        std::fs::remove_file("cargo-flamegraph.stacks")
-            .context("unable to remove temporary file 'cargo-flamegraph.stacks'")?;
+        let path = input
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("cargo-flamegraph.stacks"));
+        let buf = std::fs::read(path)
+            .with_context(|| format!("failed to read dtrace output file '{}'", path.display()))?;
+        if input.is_none() {
+            std::fs::remove_file(path)
+                .context("unable to remove temporary file 'cargo-flamegraph.stacks'")?;
+        }
 
         // Workaround #32 - fails parsing invalid utf8 dtrace output
         //
@@ -441,10 +445,26 @@ mod arch {
         let reencoded_buf = string.as_bytes().to_owned();
 
         if reencoded_buf != buf {
-            println!("Lossily converted invalid utf-8 found in cargo-flamegraph.stacks");
+            println!(
+                "Lossily converted invalid utf-8 found in {}",
+                path.display()
+            );
         }
 
         Ok(reencoded_buf)
+    }
+
+    #[test]
+    fn reads_and_preserves_supplied_stacks() -> anyhow::Result<()> {
+        let path = env::temp_dir().join(format!("flamegraph-{}.stacks", std::process::id()));
+        let data = b"  example`function+0x4\n  12\n";
+        File::create_new(&path)?.write_all(data)?;
+
+        let stacks = output(Some(path.clone()), false, None)?;
+        assert_eq!(stacks, data);
+        assert_eq!(std::fs::read(&path)?, data);
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 }
 
@@ -559,6 +579,9 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
 
     let sudo = opts.root.as_ref().map(|inner| inner.as_deref());
 
+    #[cfg(target_os = "macos")]
+    let recorded = !matches!(&workload, Workload::ReadPerf(_));
+
     let perf_output = if let Workload::ReadPerf(perf_file) = workload {
         Some(perf_file)
     } else {
@@ -581,7 +604,13 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
     #[cfg(unix)]
     signal_hook::low_level::unregister(handler);
 
-    let output = arch::output(perf_output, opts.script_no_inline, sudo)?;
+    let output = arch::output(
+        perf_output,
+        #[cfg(target_os = "macos")]
+        recorded,
+        opts.script_no_inline,
+        sudo,
+    )?;
 
     let mut demangled_output = vec![];
 
